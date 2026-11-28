@@ -1,0 +1,980 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>שש-בש מאסטר | טורנירים אונליין</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700;900&display=swap');
+    body {
+      font-family: 'Heebo', sans-serif;
+      background-color: #2c1810;
+      background-image: radial-gradient(#3e2217 1px, transparent 1px);
+      background-size: 20px 20px;
+      color: #f5ebe0;
+    }
+    .wood-card {
+      background: linear-gradient(145deg, #3d2217, #2a160e);
+      border: 1px solid #5c3828;
+      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5);
+    }
+    .ivory-panel {
+      background-color: #f7f0e6;
+      color: #2c1810;
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useMemo, useEffect, useCallback } = React;
+
+    const FIREBASE_DB_URL = "https://sheshbesh-live1-default-rtdb.europe-west1.firebasedatabase.app";
+
+    const POINTS_MAP = { regular: 1, mars: 2, turkish: 3 };
+    const TYPE_LABELS = { regular: 'רגיל (1 נק׳)', mars: 'מארס (2 נק׳)', turkish: 'מארס טורקי (3 נק׳)' };
+
+    function generateRoomCode() {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let code = '';
+      for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
+      return code;
+    }
+
+    function normalizeCode(raw) {
+      return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    }
+
+    async function dbGetTournament(code) {
+      const clean = normalizeCode(code);
+      const res = await fetch(`${FIREBASE_DB_URL}/tournaments/${clean}.json?_t=${Date.now()}`);
+      if (!res.ok) throw new Error('שגיאת תקשורת מול מסד הנתונים');
+      return await res.json();
+    }
+
+    async function dbSaveTournament(code, data) {
+      const clean = normalizeCode(code);
+      const res = await fetch(`${FIREBASE_DB_URL}/tournaments/${clean}.json`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data)
+      });
+      if (!res.ok) throw new Error('שגיאה בשמירת הנתונים');
+      return await res.json();
+    }
+
+    function App() {
+      const [savedRooms, setSavedRooms] = useState(() => {
+        try { return JSON.parse(localStorage.getItem('sb_fb_rooms') || '[]'); } catch { return []; }
+      });
+
+      const [activeCode, setActiveCode] = useState(() => localStorage.getItem('sb_fb_active') || '');
+      const [tournament, setTournament] = useState(null);
+      const [loading, setLoading] = useState(false);
+      const [syncStatus, setSyncStatus] = useState('idle');
+
+      // מסך כניסה / הצטרפות
+      const [joinInput, setJoinInput] = useState('');
+      const [showNewModal, setShowNewModal] = useState(false);
+      const [newName, setNewName] = useState('');
+      const [customCode, setCustomCode] = useState('');
+      const [newPlayers, setNewPlayers] = useState(['', '']);
+      const [creating, setCreating] = useState(false);
+
+      // מודאלים בתוך הטורניר
+      const [showAddPlayerModal, setShowAddPlayerModal] = useState(false);
+      const [extraPlayerName, setExtraPlayerName] = useState('');
+      const [showMatchModal, setShowMatchModal] = useState(false);
+      const [editingMatchId, setEditingMatchId] = useState(null);
+      const [matchForm, setMatchForm] = useState({
+        p1: '', p2: '', winner: '', type: 'regular', date: new Date().toISOString().split('T')[0]
+      });
+
+      const [selectedPlayer, setSelectedPlayer] = useState(null);
+      const [h2hP1, setH2hP1] = useState('');
+      const [h2hP2, setH2hP2] = useState('');
+
+      const rememberRoom = (code, name) => {
+        setSavedRooms(prev => {
+          const next = [{ code, name }, ...prev.filter(r => r.code !== code)];
+          localStorage.setItem('sb_fb_rooms', JSON.stringify(next));
+          return next;
+        });
+        setActiveCode(code);
+        localStorage.setItem('sb_fb_active', code);
+      };
+
+      const loadRoom = useCallback(async (code, silent = false) => {
+        const clean = normalizeCode(code);
+        if (!clean) return;
+        if (!silent) setLoading(true);
+        setSyncStatus('syncing');
+        try {
+          const data = await dbGetTournament(clean);
+          if (!data || !data.name) {
+            setSyncStatus('error');
+            if (!silent) alert(`לא נמצא טורניר עם הקוד "${clean}". בדוק שהקוד הוקלד נכון.`);
+            return;
+          }
+          setTournament({ ...data, code: clean, matches: data.matches || [] });
+          rememberRoom(clean, data.name);
+          setSyncStatus('synced');
+        } catch (err) {
+          console.error(err);
+          setSyncStatus('error');
+          if (!silent) alert('שגיאה בהתחברות למסד הנתונים. ודא שהגדרת Test Mode ב-Firebase.');
+        } finally {
+          if (!silent) setLoading(false);
+        }
+      }, []);
+
+      // טעינה אוטומטית מקישור (#code=...) או מהטורניר האחרון
+      useEffect(() => {
+        const hash = window.location.hash;
+        if (hash && hash.startsWith('#code=')) {
+          const codeFromUrl = normalizeCode(hash.replace('#code=', ''));
+          if (codeFromUrl) {
+            window.history.replaceState(null, '', window.location.pathname);
+            loadRoom(codeFromUrl);
+            return;
+          }
+        }
+        if (activeCode) {
+          loadRoom(activeCode);
+        }
+      }, []);
+
+      // רענון חי כל 5 שניות מהענן
+      useEffect(() => {
+        if (!activeCode || !tournament) return;
+        const timer = setInterval(() => loadRoom(activeCode, true), 5000);
+        return () => clearInterval(timer);
+      }, [activeCode, tournament, loadRoom]);
+
+      useEffect(() => {
+        if (tournament && tournament.players.length >= 2) {
+          if (!tournament.players.includes(h2hP1)) setH2hP1(tournament.players[0]);
+          if (!tournament.players.includes(h2hP2)) setH2hP2(tournament.players[1]);
+        }
+      }, [tournament]);
+
+      const saveToFirebase = async (updatedObj) => {
+        setTournament(updatedObj);
+        setSyncStatus('syncing');
+        try {
+          const { code, ...payload } = updatedObj;
+          await dbSaveTournament(code, payload);
+          setSyncStatus('synced');
+        } catch (err) {
+          console.error(err);
+          setSyncStatus('error');
+          alert('שגיאה בשמירה לענן. בדוק חיבור לאינטרנט.');
+        }
+      };
+
+      const calculateStats = (playersList, matchesList) => {
+        const statsMap = {};
+        playersList.forEach(p => {
+          statsMap[p] = {
+            name: p, games: 0, wins: 0, losses: 0, points: 0,
+            regularWins: 0, marsWins: 0, turkishWins: 0,
+            totalMars: 0, winRate: 0, diff: 0, streak: 0, maxStreak: 0
+          };
+        });
+
+        const sorted = [...matchesList].sort((a, b) => a.date.localeCompare(b.date));
+        sorted.forEach(m => {
+          if (!statsMap[m.p1]) statsMap[m.p1] = { name: m.p1, games: 0, wins: 0, losses: 0, points: 0, regularWins: 0, marsWins: 0, turkishWins: 0, totalMars: 0, winRate: 0, diff: 0, streak: 0, maxStreak: 0 };
+          if (!statsMap[m.p2]) statsMap[m.p2] = { name: m.p2, games: 0, wins: 0, losses: 0, points: 0, regularWins: 0, marsWins: 0, turkishWins: 0, totalMars: 0, winRate: 0, diff: 0, streak: 0, maxStreak: 0 };
+
+          const loser = m.winner === m.p1 ? m.p2 : m.p1;
+          const w = statsMap[m.winner];
+          const l = statsMap[loser];
+
+          w.games += 1;
+          w.wins += 1;
+          w.points += POINTS_MAP[m.type] || 1;
+          if (m.type === 'regular') w.regularWins += 1;
+          if (m.type === 'mars') { w.marsWins += 1; w.totalMars += 1; }
+          if (m.type === 'turkish') { w.turkishWins += 1; w.totalMars += 1; }
+          w.streak += 1;
+          if (w.streak > w.maxStreak) w.maxStreak = w.streak;
+
+          l.games += 1;
+          l.losses += 1;
+          l.streak = 0;
+        });
+
+        return Object.values(statsMap).map(s => ({
+          ...s,
+          winRate: s.games > 0 ? Math.round((s.wins / s.games) * 100) : 0,
+          diff: s.wins - s.losses
+        })).sort((a, b) => {
+          if (b.points !== a.points) return b.points - a.points;
+          if (b.winRate !== a.winRate) return b.winRate - a.winRate;
+          if (b.wins !== a.wins) return b.wins - a.wins;
+          if (b.totalMars !== a.totalMars) return b.totalMars - a.totalMars;
+          return b.diff - a.diff;
+        });
+      };
+
+      const leaderboard = useMemo(() => {
+        if (!tournament) return [];
+        return calculateStats(tournament.players, tournament.matches || []);
+      }, [tournament]);
+
+      const maxMarsCount = useMemo(() => Math.max(...leaderboard.map(p => p.totalMars), 0), [leaderboard]);
+      const maxStreakCount = useMemo(() => Math.max(...leaderboard.map(p => p.maxStreak), 0), [leaderboard]);
+
+      const playerChartData = useMemo(() => {
+        if (!selectedPlayer || !tournament) return [];
+        const byDate = {};
+        (tournament.matches || [])
+          .filter(m => m.p1 === selectedPlayer.name || m.p2 === selectedPlayer.name)
+          .forEach(m => {
+            if (!byDate[m.date]) byDate[m.date] = { date: m.date, wins: 0, losses: 0 };
+            if (m.winner === selectedPlayer.name) byDate[m.date].wins += 1;
+            else byDate[m.date].losses += 1;
+          });
+        return Object.values(byDate).sort((a, b) => a.date.localeCompare(b.date));
+      }, [selectedPlayer, tournament]);
+
+      const h2hData = useMemo(() => {
+        if (!tournament || !h2hP1 || !h2hP2 || h2hP1 === h2hP2) return null;
+        const direct = (tournament.matches || []).filter(
+          m => (m.p1 === h2hP1 && m.p2 === h2hP2) || (m.p1 === h2hP2 && m.p2 === h2hP1)
+        );
+        return {
+          stats: calculateStats([h2hP1, h2hP2], direct),
+          matches: direct.sort((a, b) => b.date.localeCompare(a.date))
+        };
+      }, [h2hP1, h2hP2, tournament]);
+
+      const openNewTournamentModal = () => {
+        setNewName('');
+        setCustomCode('');
+        setNewPlayers(['', '']);
+        setShowNewModal(true);
+      };
+
+      const handleCreateTournament = async (e) => {
+        e.preventDefault();
+        const cleanPlayers = [...new Set(newPlayers.map(p => p.trim()).filter(Boolean))];
+        if (!newName.trim() || cleanPlayers.length < 2) {
+          alert('יש להזין שם טורניר ולפחות 2 שחקנים.');
+          return;
+        }
+        const code = normalizeCode(customCode) || generateRoomCode();
+        setCreating(true);
+        try {
+          const existing = await dbGetTournament(code);
+          if (existing && existing.name) {
+            alert(`הקוד "${code}" כבר תפוס על ידי טורניר קיים. בחר קוד אחר או השאר ריק לקוד אוטומטי.`);
+            setCreating(false);
+            return;
+          }
+          const payload = {
+            name: newName.trim(),
+            players: cleanPlayers,
+            matches: [],
+            updatedAt: new Date().toISOString()
+          };
+          await dbSaveTournament(code, payload);
+          const fullObj = { ...payload, code };
+          setTournament(fullObj);
+          rememberRoom(code, payload.name);
+          setSyncStatus('synced');
+          setShowNewModal(false);
+          setNewName('');
+          setCustomCode('');
+          setNewPlayers(['', '']);
+          setSelectedPlayer(null);
+        } catch (err) {
+          alert('לא ניתן ליצור טורניר כרגע. ודא שהגדרת Test Mode ב-Firebase.');
+        } finally {
+          setCreating(false);
+        }
+      };
+
+      const handleJoinSubmit = (e) => {
+        e.preventDefault();
+        if (!joinInput.trim()) return;
+        loadRoom(joinInput);
+        setJoinInput('');
+        setSelectedPlayer(null);
+      };
+
+      const handleAddExtraPlayer = async (e) => {
+        e.preventDefault();
+        const name = extraPlayerName.trim();
+        if (!name || !tournament) return;
+        if (tournament.players.includes(name)) {
+          alert('השחקן כבר קיים בטורניר');
+          return;
+        }
+        setExtraPlayerName('');
+        setShowAddPlayerModal(false);
+        await saveToFirebase({ ...tournament, players: [...tournament.players, name] });
+      };
+
+      const openNewMatchModal = () => {
+        if (!tournament || tournament.players.length < 2) return;
+        const [p1, p2] = tournament.players;
+        setEditingMatchId(null);
+        setMatchForm({ p1, p2, winner: p1, type: 'regular', date: new Date().toISOString().split('T')[0] });
+        setShowMatchModal(true);
+      };
+
+      const openEditMatchModal = (match) => {
+        setEditingMatchId(match.id);
+        setMatchForm({ ...match });
+        setShowMatchModal(true);
+      };
+
+      const handleSaveMatch = async (e) => {
+        e.preventDefault();
+        if (matchForm.p1 === matchForm.p2) {
+          alert('יש לבחור שני שחקנים שונים');
+          return;
+        }
+        if (matchForm.winner !== matchForm.p1 && matchForm.winner !== matchForm.p2) {
+          alert('המנצח חייב להיות אחד משני השחקנים שנבחרו');
+          return;
+        }
+        const curr = tournament.matches || [];
+        const updatedMatches = editingMatchId
+          ? curr.map(m => m.id === editingMatchId ? { ...matchForm, id: editingMatchId } : m)
+          : [{ ...matchForm, id: 'm_' + Date.now() }, ...curr];
+
+        setShowMatchModal(false);
+        await saveToFirebase({ ...tournament, matches: updatedMatches });
+      };
+
+      const handleDeleteMatch = async (matchId) => {
+        if (!confirm('למחוק את המשחקון הזה?')) return;
+        const updatedMatches = (tournament.matches || []).filter(m => m.id !== matchId);
+        await saveToFirebase({ ...tournament, matches: updatedMatches });
+      };
+
+      const copyCode = () => {
+        if (!tournament?.code) return;
+        navigator.clipboard?.writeText(tournament.code);
+        alert(`קוד הטורניר הועתק: ${tournament.code}`);
+      };
+
+      const copyShareLink = () => {
+        if (!tournament?.code) return;
+        const base = window.location.href.split('#')[0];
+        const link = `${base}#code=${tournament.code}`;
+        navigator.clipboard?.writeText(link);
+        alert('קישור ישיר לטורניר הועתק! שלח לחברים בוואטסאפ.');
+      };
+
+      const maxBarVal = Math.max(...playerChartData.map(d => Math.max(d.wins, d.losses)), 1);
+
+      return (
+        <div className="min-h-screen pb-16">
+          <header className="bg-[#1e0f0a] border-b border-[#5c3828] sticky top-0 z-30 shadow-lg">
+            <div className="max-w-5xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div
+                onClick={() => { setTournament(null); setSelectedPlayer(null); }}
+                className="flex items-center gap-2 cursor-pointer"
+                title="חזרה למסך הראשי"
+              >
+                <span className="text-3xl">🎲</span>
+                <div>
+                  <h1 className="text-xl font-black text-[#e6ccb2] tracking-wide">שש-בש מאסטר</h1>
+                  <p className="text-xs text-[#b08968]">ליגת שש-בש אונליין בזמן אמת</p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                {savedRooms.length > 0 && tournament && (
+                  <select
+                    value={activeCode}
+                    onChange={(e) => { setSelectedPlayer(null); loadRoom(e.target.value); }}
+                    className="bg-[#3d2217] border border-[#7f5539] rounded-lg px-2.5 py-2 text-xs font-bold text-[#f5ebe0]"
+                  >
+                    {savedRooms.map(r => (
+                      <option key={r.code} value={r.code}>{r.name} ({r.code})</option>
+                    ))}
+                  </select>
+                )}
+
+                {tournament && (
+                  <button
+                    onClick={() => { setTournament(null); setSelectedPlayer(null); }}
+                    className="bg-[#3d2217] hover:bg-[#5c3828] border border-[#ddb892]/40 text-[#ffd166] font-bold px-3 py-2 rounded-lg text-xs sm:text-sm"
+                  >
+                    🔑 החלף קוד
+                  </button>
+                )}
+
+                <button
+                  onClick={openNewTournamentModal}
+                  className="bg-[#8b2635] hover:bg-[#a32e3f] text-white font-bold px-3.5 py-2 rounded-lg text-xs sm:text-sm shadow transition flex items-center gap-1"
+                >
+                  <span>+</span> טורניר חדש
+                </button>
+              </div>
+            </div>
+          </header>
+
+          {loading ? (
+            <main className="max-w-md mx-auto px-4 pt-16 text-center space-y-3">
+              <div className="text-5xl animate-bounce">🎲</div>
+              <p className="text-lg font-bold text-[#e6ccb2]">טוען נתוני טורניר...</p>
+            </main>
+          ) : !tournament ? (
+            <main className="max-w-md mx-auto px-4 pt-10">
+              <div className="ivory-panel rounded-2xl p-7 shadow-2xl border-2 border-[#ddb892] space-y-6">
+                <div className="text-center space-y-2">
+                  <div className="text-5xl">🎲</div>
+                  <h2 className="text-2xl font-black text-[#2c1810]">כניסה לטורניר</h2>
+                  <p className="text-sm text-[#6c584c]">
+                    הזן קוד טורניר קיים כדי לצפות ולעדכן תוצאות מכל מכשיר, או פתח טורניר חדש מאפס.
+                  </p>
+                </div>
+
+                <form onSubmit={handleJoinSubmit} className="space-y-3">
+                  <input
+                    type="text"
+                    dir="ltr"
+                    required
+                    placeholder="הכנס קוד טורניר (למשל A7K92B)"
+                    value={joinInput}
+                    onChange={(e) => setJoinInput(e.target.value.toUpperCase())}
+                    className="w-full border-2 border-[#b08968] focus:border-[#8b2635] outline-none rounded-xl px-4 py-3 text-lg font-mono font-black text-center tracking-widest bg-white uppercase"
+                  />
+                  <button
+                    type="submit"
+                    className="w-full bg-[#2d6a4f] hover:bg-[#388261] text-white font-black py-3.5 rounded-xl text-base shadow-lg transition"
+                  >
+                    כניסה לטורניר ➔
+                  </button>
+                </form>
+
+                {savedRooms.length > 0 && (
+                  <div className="border-t border-[#d5bdaf] pt-4 space-y-2">
+                    <div className="text-xs font-bold text-[#6c584c]">טורנירים אחרונים במכשיר זה:</div>
+                    <div className="flex flex-wrap gap-2">
+                      {savedRooms.map(r => (
+                        <button
+                          key={r.code}
+                          onClick={() => loadRoom(r.code)}
+                          className="bg-white hover:bg-[#e6ccb2]/40 border border-[#b08968] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5"
+                        >
+                          <span>{r.name}</span>
+                          <span dir="ltr" className="font-mono text-[#8b2635]">#{r.code}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="border-t border-[#d5bdaf] pt-4 text-center">
+                  <button
+                    onClick={openNewTournamentModal}
+                    className="w-full bg-[#8b2635] hover:bg-[#a32e3f] text-white font-black py-3 rounded-xl text-sm shadow transition"
+                  >
+                    + פתיחת טורניר חדש וקבלת קוד
+                  </button>
+                </div>
+              </div>
+            </main>
+          ) : (
+            <main className="max-w-5xl mx-auto px-4 pt-6 space-y-6">
+              {/* בר כותרת וקוד טורניר */}
+              <div className="wood-card rounded-xl p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-xl font-black text-[#e6ccb2]">{tournament.name}</h2>
+                      <span className={`text-[11px] px-2 py-0.5 rounded-full font-bold ${
+                        syncStatus === 'syncing' ? 'bg-yellow-600/40 text-yellow-200' :
+                        syncStatus === 'error' ? 'bg-red-600/40 text-red-200' :
+                        'bg-emerald-700/40 text-emerald-200'
+                      }`}>
+                        {syncStatus === 'syncing' ? 'מסנכרן...' : syncStatus === 'error' ? 'שגיאת רשת' : '● מחובר אונליין'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#b08968] mt-0.5">
+                      {tournament.players.length} שחקנים • {(tournament.matches || []).length} משחקונים שוחקו
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      onClick={() => loadRoom(tournament.code)}
+                      className="bg-[#3d2217] hover:bg-[#5c3828] text-[#e6ccb2] px-3 py-2 rounded-lg text-sm font-semibold border border-[#5c3828]"
+                    >
+                      🔄 רענן
+                    </button>
+                    <button
+                      onClick={() => setShowAddPlayerModal(true)}
+                      className="bg-[#5c3828] hover:bg-[#6f4532] text-[#f5ebe0] px-3 py-2 rounded-lg text-sm font-semibold transition"
+                    >
+                      + הוסף שחקן
+                    </button>
+                    <button
+                      onClick={openNewMatchModal}
+                      className="bg-[#2d6a4f] hover:bg-[#388261] text-white px-4 py-2 rounded-lg text-sm font-bold shadow transition"
+                    >
+                      🎲 הוסף משחקון
+                    </button>
+                  </div>
+                </div>
+
+                <div className="bg-[#1e0f0a] border border-[#7f5539] rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs text-[#b08968] font-bold">🔑 קוד טורניר לשיתוף:</span>
+                    <code
+                      dir="ltr"
+                      className="bg-[#2c1810] border border-[#ddb892]/40 text-[#ffd166] font-mono font-black text-lg px-3 py-0.5 rounded-lg tracking-wider select-all"
+                    >
+                      {tournament.code}
+                    </code>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={copyCode}
+                      className="bg-[#3d2217] hover:bg-[#5c3828] text-[#ffd166] px-3 py-1.5 rounded-lg text-xs font-bold border border-[#ffd166]/30"
+                    >
+                      📋 העתק קוד
+                    </button>
+                    <button
+                      onClick={copyShareLink}
+                      className="bg-[#3d2217] hover:bg-[#5c3828] text-[#e6ccb2] px-3 py-1.5 rounded-lg text-xs font-bold border border-[#e6ccb2]/30"
+                    >
+                      📤 העתק קישור ישיר
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* טבלת דירוג */}
+              <section className="wood-card rounded-xl overflow-hidden">
+                <div className="p-4 border-b border-[#5c3828] flex items-center justify-between">
+                  <h3 className="font-bold text-lg text-[#e6ccb2]">טבלת דירוג וסיכום משחקונים</h3>
+                  <span className="text-xs text-[#b08968]">לחץ על שם שחקן לפירוט וגרף</span>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-right border-collapse">
+                    <thead>
+                      <tr className="bg-[#1e0f0a] text-[#ddb892] text-xs uppercase border-b border-[#5c3828]">
+                        <th className="py-3 px-3">#</th>
+                        <th className="py-3 px-3">שם</th>
+                        <th className="py-3 px-3 text-center">משחקים</th>
+                        <th className="py-3 px-3 text-center">ניצחונות</th>
+                        <th className="py-3 px-3 text-center">הפסדים</th>
+                        <th className="py-3 px-3 text-center">נקודות</th>
+                        <th className="py-3 px-3 text-center">אחוז ניצחון</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#4a2b1d] text-sm">
+                      {leaderboard.map((player, idx) => (
+                        <tr
+                          key={player.name}
+                          onClick={() => setSelectedPlayer(player)}
+                          className={`cursor-pointer transition hover:bg-[#4a2b1d] ${
+                            selectedPlayer?.name === player.name ? 'bg-[#523020]' : ''
+                          }`}
+                        >
+                          <td className="py-3 px-3 font-bold text-[#b08968]">
+                            {idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : idx + 1}
+                          </td>
+                          <td className="py-3 px-3 font-bold text-[#f5ebe0]">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="underline decoration-[#b08968]/50 underline-offset-4">{player.name}</span>
+                              {player.totalMars > 0 && player.totalMars === maxMarsCount && (
+                                <span title="מלך המארסים" className="text-xs bg-[#8b2635] px-1.5 py-0.5 rounded text-white">👑 מארסים</span>
+                              )}
+                              {player.maxStreak >= 3 && player.maxStreak === maxStreakCount && (
+                                <span title="שיאן רצף ניצחונות" className="text-xs bg-[#b5651d] px-1.5 py-0.5 rounded text-white">🔥 {player.maxStreak}</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-center">{player.games}</td>
+                          <td className="py-3 px-3 text-center text-[#74c69d] font-bold">{player.wins}</td>
+                          <td className="py-3 px-3 text-center text-[#e56b6f]">{player.losses}</td>
+                          <td className="py-3 px-3 text-center font-black text-base text-[#ffd166]">{player.points}</td>
+                          <td className="py-3 px-3 text-center font-semibold">{player.winRate}%</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              {/* כרטיס שחקן וגרף */}
+              {selectedPlayer && (
+                <section className="ivory-panel rounded-xl p-5 shadow-xl border-2 border-[#ddb892] space-y-4">
+                  <div className="flex items-center justify-between border-b border-[#d5bdaf] pb-3">
+                    <div>
+                      <h3 className="text-xl font-black text-[#2c1810]">כרטיס שחקן: {selectedPlayer.name}</h3>
+                      <p className="text-xs text-[#6c584c]">התפלגות סוגי ניצחונות וביצועים לאורך זמן</p>
+                    </div>
+                    <button
+                      onClick={() => setSelectedPlayer(null)}
+                      className="text-sm bg-[#d5bdaf] hover:bg-[#c4a796] px-3 py-1 rounded-lg font-bold"
+                    >
+                      סגור ✕
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
+                    <div className="bg-white/80 p-3 rounded-lg border border-[#d5bdaf]">
+                      <div className="text-xs text-[#6c584c]">ניצחון רגיל (1 נק׳)</div>
+                      <div className="text-2xl font-black text-[#2d6a4f]">{selectedPlayer.regularWins}</div>
+                    </div>
+                    <div className="bg-white/80 p-3 rounded-lg border border-[#d5bdaf]">
+                      <div className="text-xs text-[#6c584c]">מארס (2 נק׳)</div>
+                      <div className="text-2xl font-black text-[#1b4332]">{selectedPlayer.marsWins}</div>
+                    </div>
+                    <div className="bg-white/80 p-3 rounded-lg border border-[#d5bdaf]">
+                      <div className="text-xs text-[#6c584c]">מארס טורקי (3 נק׳)</div>
+                      <div className="text-2xl font-black text-[#8b2635]">{selectedPlayer.turkishWins}</div>
+                    </div>
+                    <div className="bg-white/80 p-3 rounded-lg border border-[#d5bdaf]">
+                      <div className="text-xs text-[#6c584c]">סה״כ הפסדים</div>
+                      <div className="text-2xl font-black text-[#bc4749]">{selectedPlayer.losses}</div>
+                    </div>
+                  </div>
+
+                  <div className="bg-white/90 p-4 rounded-xl border border-[#d5bdaf]">
+                    <h4 className="font-bold text-sm mb-3 text-[#2c1810]">גרף ניצחונות (מעל 0) והפסדים (מתחת ל-0) לפי תאריך</h4>
+                    {playerChartData.length === 0 ? (
+                      <p className="text-sm text-center py-6 text-gray-500">אין עדיין משחקים להצגה</p>
+                    ) : (
+                      <div className="overflow-x-auto pb-2">
+                        <div className="min-w-[320px] flex items-center justify-around gap-4 pt-4 pb-2">
+                          {playerChartData.map(day => {
+                            const winHeight = (day.wins / maxBarVal) * 70;
+                            const lossHeight = (day.losses / maxBarVal) * 70;
+                            return (
+                              <div key={day.date} className="flex flex-col items-center flex-1">
+                                <div className="h-[85px] flex flex-col justify-end items-center w-full">
+                                  {day.wins > 0 && (
+                                    <>
+                                      <span className="text-xs font-bold text-[#2d6a4f] mb-0.5">+{day.wins}</span>
+                                      <div
+                                        style={{ height: `${Math.max(winHeight, 12)}px` }}
+                                        className="w-8 bg-[#2d6a4f] rounded-t-md transition-all"
+                                      />
+                                    </>
+                                  )}
+                                </div>
+
+                                <div className="w-full border-t-2 border-[#2c1810] my-0.5" />
+
+                                <div className="h-[85px] flex flex-col justify-start items-center w-full">
+                                  {day.losses > 0 && (
+                                    <>
+                                      <div
+                                        style={{ height: `${Math.max(lossHeight, 12)}px` }}
+                                        className="w-8 bg-[#bc4749] rounded-b-md transition-all"
+                                      />
+                                      <span className="text-xs font-bold text-[#bc4749] mt-0.5">-{day.losses}</span>
+                                    </>
+                                  )}
+                                </div>
+
+                                <span className="text-[11px] font-semibold text-[#6c584c] mt-2">
+                                  {day.date.slice(5)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {/* מאזן ראש בראש */}
+              {leaderboard.length >= 2 && (
+                <section className="wood-card rounded-xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#5c3828] pb-3">
+                    <h3 className="font-bold text-lg text-[#e6ccb2]">⚔️ מאזן ראש בראש (מפגשים ישירים)</h3>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={h2hP1}
+                        onChange={(e) => setH2hP1(e.target.value)}
+                        className="bg-[#1e0f0a] border border-[#7f5539] rounded-lg px-3 py-1.5 text-sm font-bold"
+                      >
+                        {leaderboard.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                      </select>
+                      <span className="text-xs font-bold text-[#b08968]">נגד</span>
+                      <select
+                        value={h2hP2}
+                        onChange={(e) => setH2hP2(e.target.value)}
+                        className="bg-[#1e0f0a] border border-[#7f5539] rounded-lg px-3 py-1.5 text-sm font-bold"
+                      >
+                        {leaderboard.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
+                      </select>
+                    </div>
+                  </div>
+
+                  {h2hP1 === h2hP2 ? (
+                    <p className="text-sm text-[#b08968]">בחר שני שחקנים שונים כדי לראות את המאזן ביניהם.</p>
+                  ) : h2hData && (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-2 gap-4">
+                        {h2hData.stats.map(st => (
+                          <div key={st.name} className="bg-[#1e0f0a] p-4 rounded-xl border border-[#5c3828] text-center space-y-1">
+                            <div className="text-lg font-black text-[#ddb892]">{st.name}</div>
+                            <div className="text-3xl font-black text-[#ffd166]">{st.points} <span className="text-xs font-normal">נק׳</span></div>
+                            <div className="text-xs text-[#b08968]">
+                              {st.wins} ניצחונות ({st.winRate}%) • {st.regularWins} רגיל | {st.marsWins} מארס | {st.turkishWins} טורקי
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="text-xs text-center text-[#b08968]">
+                        סה״כ {h2hData.matches.length} משחקונים ישירים בין {h2hP1} ל-{h2hP2}
+                      </p>
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* היסטוריית משחקונים */}
+              <section className="wood-card rounded-xl p-5 space-y-3">
+                <h3 className="font-bold text-lg text-[#e6ccb2]">📜 היסטוריית משחקונים בטורניר</h3>
+                {(tournament.matches || []).length === 0 ? (
+                  <p className="text-sm text-[#b08968]">עדיין לא הוזנו משחקונים. לחץ על "הוסף משחקון" למעלה!</p>
+                ) : (
+                  <div className="space-y-2">
+                    {[...(tournament.matches || [])].sort((a, b) => b.date.localeCompare(a.date)).map(m => (
+                      <div key={m.id} className="bg-[#1e0f0a] p-3 rounded-lg border border-[#4a2b1d] flex flex-wrap items-center justify-between gap-2 text-sm">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs bg-[#3d2217] px-2 py-0.5 rounded text-[#ddb892]">{m.date}</span>
+                          <span className={m.winner === m.p1 ? 'font-bold text-[#74c69d]' : 'text-[#b08968]'}>{m.p1}</span>
+                          <span className="text-xs text-[#7f5539]">נגד</span>
+                          <span className={m.winner === m.p2 ? 'font-bold text-[#74c69d]' : 'text-[#b08968]'}>{m.p2}</span>
+                          <span className="text-xs bg-[#8b2635]/40 border border-[#8b2635] px-2 py-0.5 rounded text-[#f5ebe0]">
+                            מנצח: {m.winner} ({TYPE_LABELS[m.type]})
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button onClick={() => openEditMatchModal(m)} className="text-xs text-[#ddb892] hover:underline">ערוך</button>
+                          <button onClick={() => handleDeleteMatch(m.id)} className="text-xs text-[#e56b6f] hover:underline">מחק</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </main>
+          )}
+
+          {/* מודאל טורניר חדש */}
+          {showNewModal && (
+            <div className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4 overflow-y-auto">
+              <form onSubmit={handleCreateTournament} className="ivory-panel rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl my-auto">
+                <h3 className="text-xl font-black">🏆 פתיחת טורניר חדש</h3>
+                
+                <div>
+                  <label className="block text-xs font-bold mb-1">שם הטורניר</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="למשל: אליפות החבר׳ה 2026"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    className="w-full border border-[#b08968] rounded-lg px-3 py-2 text-sm bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold mb-1">קוד טורניר מותאם אישית (אופציונלי)</label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    placeholder="השאר ריק לקוד אוטומטי (או כתוב למשל LIGA26)"
+                    value={customCode}
+                    onChange={(e) => setCustomCode(e.target.value.toUpperCase())}
+                    className="w-full border border-[#b08968] rounded-lg px-3 py-2 text-sm font-mono bg-white uppercase"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <label className="block text-xs font-bold">שמות השחקנים (מינימום 2)</label>
+                  {newPlayers.map((pl, idx) => (
+                    <div key={idx} className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        required={idx < 2}
+                        placeholder={`שם שחקן ${idx + 1}`}
+                        value={pl}
+                        onChange={(e) => {
+                          const copy = [...newPlayers];
+                          copy[idx] = e.target.value;
+                          setNewPlayers(copy);
+                        }}
+                        className="w-full border border-[#b08968] rounded-lg px-3 py-2 text-sm bg-white"
+                      />
+                      {newPlayers.length > 2 && (
+                        <button
+                          type="button"
+                          onClick={() => setNewPlayers(newPlayers.filter((_, i) => i !== idx))}
+                          className="text-xs text-[#bc4749] font-bold px-2 py-1 hover:bg-[#bc4749]/10 rounded"
+                          title="הסר שורה"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setNewPlayers([...newPlayers, ''])}
+                    className="text-xs font-bold text-[#8b2635] hover:underline"
+                  >
+                    + הוסף שחקן נוסף
+                  </button>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button type="button" onClick={() => setShowNewModal(false)} className="px-4 py-2 text-sm font-bold text-gray-600">ביטול</button>
+                  <button
+                    type="submit"
+                    disabled={creating}
+                    className="bg-[#8b2635] disabled:opacity-50 text-white px-5 py-2 rounded-lg text-sm font-bold"
+                  >
+                    {creating ? 'יוצר...' : 'צור טורניר'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* מודאל הוספת שחקן */}
+          {showAddPlayerModal && (
+            <div className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4">
+              <form onSubmit={handleAddExtraPlayer} className="ivory-panel rounded-2xl max-w-sm w-full p-6 space-y-4 shadow-2xl">
+                <h3 className="text-lg font-black">הוספת שחקן לטורניר</h3>
+                <input
+                  type="text"
+                  required
+                  placeholder="שם השחקן החדש"
+                  value={extraPlayerName}
+                  onChange={(e) => setExtraPlayerName(e.target.value)}
+                  className="w-full border border-[#b08968] rounded-lg px-3 py-2 text-sm bg-white"
+                />
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setShowAddPlayerModal(false)} className="px-4 py-2 text-sm font-bold text-gray-600">ביטול</button>
+                  <button type="submit" className="bg-[#2d6a4f] text-white px-4 py-2 rounded-lg text-sm font-bold">הוסף</button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* מודאל הוספת/עריכת משחקון */}
+          {showMatchModal && tournament && (
+            <div className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-4">
+              <form onSubmit={handleSaveMatch} className="ivory-panel rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+                <h3 className="text-xl font-black">{editingMatchId ? 'עריכת משחקון' : '🎲 תיעוד משחקון חדש'}</h3>
+                
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold mb-1">שחקן 1</label>
+                    <select
+                      value={matchForm.p1}
+                      onChange={(e) => setMatchForm({ ...matchForm, p1: e.target.value, winner: e.target.value })}
+                      className="w-full border border-[#b08968] rounded-lg px-3 py-2 text-sm bg-white"
+                    >
+                      {tournament.players.map(p => <option key={p} value={p}>{p}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold mb-1">שחקן 2</label>
+                    <select
+                      value={matchForm.p2}
+                      onChange={(e) => setMatchForm({ ...matchForm, p2: e.target.value })}
+                      className="w-full border border-[#b08968] rounded-lg px-3 py-2 text-sm bg-white"
+                    >
+                      {tournament.players.map(p => <option key={p} value={p}>{p}</option>)}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold mb-1">תאריך המשחקון</label>
+                  <input
+                    type="date"
+                    required
+                    value={matchForm.date}
+                    onChange={(e) => setMatchForm({ ...matchForm, date: e.target.value })}
+                    className="w-full border border-[#b08968] rounded-lg px-3 py-2 text-sm bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold mb-1">מי ניצח?</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {[matchForm.p1, matchForm.p2].map(pl => (
+                      <button
+                        type="button"
+                        key={pl}
+                        onClick={() => setMatchForm({ ...matchForm, winner: pl })}
+                        className={`py-2 px-3 rounded-lg font-bold text-sm border transition ${
+                          matchForm.winner === pl
+                            ? 'bg-[#2d6a4f] text-white border-[#2d6a4f]'
+                            : 'bg-white text-[#2c1810] border-[#b08968]'
+                        }`}
+                      >
+                        🏆 {pl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold mb-1">סוג ניצחון</label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { id: 'regular', label: 'רגיל', pts: '1 נק׳' },
+                      { id: 'mars', label: 'מארס', pts: '2 נק׳' },
+                      { id: 'turkish', label: 'מארס טורקי', pts: '3 נק׳' }
+                    ].map(tp => (
+                      <button
+                        type="button"
+                        key={tp.id}
+                        onClick={() => setMatchForm({ ...matchForm, type: tp.id })}
+                        className={`py-2 px-2 rounded-lg text-center border transition ${
+                          matchForm.type === tp.id
+                            ? 'bg-[#8b2635] text-white border-[#8b2635]'
+                            : 'bg-white text-[#2c1810] border-[#b08968]'
+                        }`}
+                      >
+                        <div className="font-bold text-xs">{tp.label}</div>
+                        <div className="text-[11px] opacity-80">{tp.pts}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button type="button" onClick={() => setShowMatchModal(false)} className="px-4 py-2 text-sm font-bold text-gray-600">ביטול</button>
+                  <button type="submit" className="bg-[#2d6a4f] text-white px-5 py-2 rounded-lg text-sm font-bold">שמור משחקון</button>
+                </div>
+              </form>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
